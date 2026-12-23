@@ -13,6 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from frontend.api_client import (
     send_chat_message,
     send_rag_qa,
+    send_hybrid_research,
     upload_document,
     APIClientError,
 )
@@ -78,6 +79,8 @@ def initialize_session_state():
         "anthropic_conversation_id": None,
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "user_prompt": "",
+        "hybrid_research_history": [],
+        "hybrid_research_error": None,
     }
 
     for key, value in defaults.items():
@@ -100,6 +103,8 @@ def clear_conversation():
 
     st.session_state["openai_conversation_id"] = None
     st.session_state["anthropic_conversation_id"] = None
+    st.session_state["hybrid_research_history"] = []
+    st.session_state["hybrid_research_error"] = None
 
     st.rerun()
 
@@ -454,6 +459,118 @@ def execute_requests(
         )
 
 
+def execute_hybrid_research(user_prompt: str):
+    """Run the combined Document RAG + Compare Both Models workflow."""
+
+    for provider_key in ("openai", "anthropic"):
+        st.session_state[f"{provider_key}_history"].append({
+            "role": "user",
+            "content": user_prompt,
+        })
+
+    st.session_state["hybrid_research_error"] = None
+
+    try:
+        with st.spinner("Retrieving evidence and comparing model responses..."):
+            result = send_hybrid_research(
+                question=user_prompt,
+                top_k=5,
+                min_score=0.2,
+                sufficiency_score=0.5,
+                web_max_results=5,
+            )
+
+        for provider_key, answer_key, metadata_key in (
+            ("openai", "gpt_answer", "gpt_metadata"),
+            ("anthropic", "claude_answer", "claude_metadata"),
+        ):
+            st.session_state[f"{provider_key}_history"].append({
+                "role": "assistant",
+                "content": result.get(answer_key, "No answer returned."),
+                "metadata": result.get(metadata_key) or {},
+            })
+
+        st.session_state["hybrid_research_history"].append(result)
+
+    except APIClientError as exc:
+        logger.exception("Hybrid research API request failed")
+        st.session_state["hybrid_research_error"] = str(exc)
+
+    except Exception as exc:
+        logger.exception("Unexpected hybrid research error")
+        st.session_state["hybrid_research_error"] = (
+            f"Unexpected error: {exc}"
+        )
+
+
+def display_hybrid_research(result: dict, result_index: int):
+    """Show retrieval status, source references, synthesis, and metadata."""
+
+    retrieval_status = result.get("retrieval_status", "unknown")
+    st.write(f"**Retrieval status:** {retrieval_status.title()}")
+
+    fallback_triggered = result.get("web_fallback_used", False)
+    st.write(
+        "**Web search fallback:** "
+        + ("Triggered" if fallback_triggered else "Not triggered")
+    )
+
+    st.markdown("#### Final Claude synthesis")
+    st.markdown(result.get("synthesis") or "No synthesis returned.")
+    synthesis_metadata = result.get("synthesis_metadata") or {}
+    if synthesis_metadata:
+        with st.expander("Synthesis model metadata"):
+            st.json(synthesis_metadata)
+
+    markdown_content = result.get("markdown_content") or ""
+    if markdown_content.strip():
+        st.markdown("#### Markdown artifact")
+        with st.expander("Preview Markdown artifact"):
+            st.markdown(markdown_content)
+        st.download_button(
+            "Download Markdown",
+            data=markdown_content,
+            file_name=result.get("markdown_filename") or "hybrid_research.md",
+            mime="text/markdown",
+            key=f"hybrid_markdown_download_{result_index}",
+        )
+        generated_at = result.get("markdown_generated_at")
+        if generated_at:
+            st.caption(f"Artifact generated at {generated_at}")
+    else:
+        st.caption("Markdown artifact is unavailable for this result.")
+
+    document_sources = result.get("document_sources") or []
+    st.markdown("#### Retrieved document sources")
+    if not document_sources:
+        st.caption("No document sources were retrieved.")
+    for source in document_sources:
+        source_id = source.get("source_id", "Unknown")
+        with st.expander(
+            f"{source_id} — {source.get('document_id', 'Unknown document')}"
+        ):
+            st.write(f"**Chunk ID:** {source.get('chunk_id', 'Unknown')}")
+            st.write(f"**Page:** {source.get('page_number') or 'Not available'}")
+            st.write(f"**Similarity:** {source.get('similarity_score')}")
+            st.write(source.get("excerpt") or "")
+
+    web_sources = result.get("web_sources") or []
+    st.markdown("#### Web sources")
+    if not web_sources:
+        st.caption("No web sources were returned.")
+    for source in web_sources:
+        source_id = source.get("source_id", "Unknown")
+        title = source.get("title") or source.get("url") or source_id
+        url = source.get("url")
+        if url:
+            st.link_button(f"[{source_id}] {title}", url)
+        else:
+            st.write(f"[{source_id}] {title}")
+        with st.expander(f"{source_id} source details"):
+            st.caption(source.get("published_date") or "Publication date unavailable")
+            st.write(source.get("content") or "")
+
+
 
 
 # ==================================================
@@ -495,7 +612,8 @@ with config_col:
     )
 
     st.caption(
-        "The same system prompt is applied to every selected model."
+        "Applied to Normal Chat and single-model Document RAG. "
+        "Hybrid research uses built-in grounding instructions."
     )
 
     st.divider()
@@ -576,7 +694,8 @@ with prompt_col:
         st.caption(
             "Answers will be grounded in your indexed documents. "
             "All documents are searched unless a document filter "
-            "is supplied."
+            "is supplied. Comparing both models uses hybrid research "
+            "with web fallback when document evidence is insufficient."
         )
     else:
         st.caption(
@@ -654,19 +773,25 @@ if selected_providers:
             "Please enter a user prompt before submitting."
         )
 
-    elif not system_prompt.strip():
+    elif not system_prompt.strip() and not (
+        rag_mode and selected_providers == ["openai", "anthropic"]
+    ):
 
         st.warning(
             "Please enter a system prompt before submitting."
         )
 
     else:
-        execute_requests(
-            selected_providers=selected_providers,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            rag_mode=rag_mode,
-        )        
+        st.session_state["hybrid_research_error"] = None
+        if rag_mode and selected_providers == ["openai", "anthropic"]:
+            execute_hybrid_research(user_prompt)
+        else:
+            execute_requests(
+                selected_providers=selected_providers,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                rag_mode=rag_mode,
+            )
 
         st.rerun()
 
@@ -719,6 +844,24 @@ with anthropic_col:
     st.divider()
 
     display_history("anthropic")
+
+
+if st.session_state.get("hybrid_research_error"):
+    st.error(
+        f"Hybrid research failed: "
+        f"{st.session_state['hybrid_research_error']}"
+    )
+
+hybrid_history = st.session_state.get("hybrid_research_history") or []
+if hybrid_history:
+    st.divider()
+    st.subheader("Hybrid research details")
+    for index, result in enumerate(hybrid_history):
+        with st.expander(
+            f"Research result: {result.get('question', 'Question')}",
+            expanded=index == len(hybrid_history) - 1,
+        ):
+            display_hybrid_research(result, index)
 
 
 # ==================================================

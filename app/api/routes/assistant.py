@@ -14,6 +14,9 @@ from app.api.dependencies import (
 from app.models.schemas import ChatRequest, ChatResponse
 from app.services.assistant import AssistantService
 from app.rag.orchestrator import RAGOrchestrator
+from app.rag.hybrid_research_orchestrator import HybridResearchOrchestrator
+from app.rag.hybrid_schemas import HybridResearchRequest, HybridResearchResponse
+from app.api.dependencies import get_hybrid_research_orchestrator
 
 router = APIRouter(
     prefix="/assistant",
@@ -49,9 +52,32 @@ async def rag_qa(
             status_code=502,
             detail="LLM generation failed while processing the RAG request.",
         ) from exc
-
     except Exception as exc:
         raise HTTPException(
             status_code=500,
             detail="An unexpected error occurred while processing the RAG request.",
+        ) from exc
+
+
+@router.post(
+    "/research",
+    response_model=HybridResearchResponse,
+)
+async def hybrid_research(
+    request: HybridResearchRequest,
+    orchestrator: HybridResearchOrchestrator = Depends(
+        get_hybrid_research_orchestrator
+    ),
+):
+    try:
+        return await orchestrator.answer(request)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="LLM generation failed while processing the research request.",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred while processing the research request.",
         ) from exc

@@ -17,6 +17,7 @@ from app.rag.embeddings import EmbeddingService
 from app.rag.vector_store import FAISSVectorStore
 from app.rag.retrieval_service import SemanticRetrievalService
 from app.rag.orchestrator import RAGOrchestrator
+from app.rag.hybrid_research_orchestrator import HybridResearchOrchestrator
 
 @lru_cache
 def get_settings() -> Settings:
@@ -153,4 +154,13 @@ def get_rag_orchestrator() -> RAGOrchestrator:
     return RAGOrchestrator(
         retrieval_service=get_semantic_retrieval_service(),
         provider_registry=registry,
+    )
+
+
+@lru_cache
+def get_hybrid_research_orchestrator() -> HybridResearchOrchestrator:
+    return HybridResearchOrchestrator(
+        retrieval_service=get_semantic_retrieval_service(),
+        provider_registry=get_rag_orchestrator().provider_registry,
+        web_search_service=get_web_search_service(),
     )

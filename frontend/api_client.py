@@ -24,6 +24,10 @@ RAG_QA_ENDPOINT = (
     f"{API_BASE_URL.rstrip('/')}/api/v1/assistant/qa"
 )
 
+HYBRID_RESEARCH_ENDPOINT = (
+    f"{API_BASE_URL.rstrip('/')}/api/v1/assistant/research"
+)
+
 DOCUMENT_UPLOAD_ENDPOINT = (
     f"{API_BASE_URL.rstrip('/')}/api/v1/documents/upload"
 )
@@ -218,4 +222,50 @@ def send_rag_qa(
     except httpx.RequestError as exc:
         raise APIClientError(
             f"Unable to connect to RAG QA API: {exc}"
+        ) from exc
+
+
+def send_hybrid_research(
+    question: str,
+    document_id: str | None = None,
+    top_k: int = 5,
+    min_score: float = 0.2,
+    sufficiency_score: float = 0.5,
+    web_max_results: int = 5,
+) -> dict:
+    """Run document retrieval with web fallback and dual-model synthesis."""
+
+    payload = {
+        "question": question,
+        "top_k": top_k,
+        "min_score": min_score,
+        "sufficiency_score": sufficiency_score,
+        "web_max_results": web_max_results,
+    }
+
+    if document_id:
+        payload["document_id"] = document_id
+
+    try:
+        response = httpx.post(
+            HYBRID_RESEARCH_ENDPOINT,
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    except httpx.HTTPStatusError as exc:
+        try:
+            error_detail = exc.response.json()
+        except ValueError:
+            error_detail = exc.response.text
+
+        raise APIClientError(
+            f"HTTP {exc.response.status_code}: {error_detail}"
+        ) from exc
+
+    except httpx.RequestError as exc:
+        raise APIClientError(
+            f"Unable to connect to hybrid research API: {exc}"
         ) from exc
